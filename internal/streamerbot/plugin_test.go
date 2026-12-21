@@ -22,6 +22,7 @@ type fakeHost struct {
 	patches      []recordedPatch
 	slotSettings map[string]map[string]any
 	globals      map[string]any
+	saveCount    int
 	logs         []string
 	timers       map[string]uint32
 	wsConnects   []WSConnectRequest
@@ -65,6 +66,7 @@ func (f *fakeHost) GetGlobalSettings() map[string]any {
 func (f *fakeHost) SaveGlobalSettings(settings map[string]any) error {
 	f.mu.Lock()
 	f.globals = maps.Clone(settings)
+	f.saveCount++
 	f.mu.Unlock()
 	return nil
 }
@@ -491,5 +493,65 @@ func TestSandboxBlockedAndAuthFailureBehavior(t *testing.T) {
 	_ = p.HandleWSEvent(WSEvent{ConnID: connIDMain, Event: "closed"})
 	if _, scheduled := host.timers[timerReconnect]; scheduled {
 		t.Fatal("did not expect reconnect timer scheduled after authentication failure")
+	}
+}
+
+func TestOfflineReconnectDoesNotSpamSettingsOrLogs(t *testing.T) {
+	host := newFakeHost()
+	host.globals = map[string]any{
+		SettingHost:        "127.0.0.1",
+		SettingPort:        8080,
+		SettingAutoConnect: true,
+	}
+	p := NewPlugin(host)
+
+	if err := p.OnStart(); err != nil {
+		t.Fatalf("OnStart() error = %v", err)
+	}
+	_ = p.HandleWSEvent(WSEvent{ConnID: connIDMain, Event: "error", Error: "dial tcp 127.0.0.1:8080: connection refused"})
+	_ = p.HandleWSEvent(WSEvent{ConnID: connIDMain, Event: "closed", Error: "dial tcp 127.0.0.1:8080: connection refused"})
+
+	savesAfterFirstFailure := host.saveCount
+	logsAfterFirstFailure := len(host.logs)
+	if logsAfterFirstFailure != 1 {
+		t.Fatalf("expected 1 error log after first failure, got %d (%+v)", logsAfterFirstFailure, host.logs)
+	}
+
+	// Subsequent background reconnect cycles with the same error must not rewrite settings or repeat logs.
+	for i := range 3 {
+		if err := p.OnTimer(TimerEvent{TimerID: timerReconnect}); err != nil {
+			t.Fatalf("OnTimer(reconnect) #%d error = %v", i, err)
+		}
+		_ = p.HandleWSEvent(WSEvent{ConnID: connIDMain, Event: "error", Error: "dial tcp 127.0.0.1:8080: connection refused"})
+		_ = p.HandleWSEvent(WSEvent{ConnID: connIDMain, Event: "closed", Error: "dial tcp 127.0.0.1:8080: connection refused"})
+	}
+
+	if host.saveCount != savesAfterFirstFailure {
+		t.Fatalf("expected no extra SaveGlobalSettings calls during identical offline retries, before=%d after=%d", savesAfterFirstFailure, host.saveCount)
+	}
+	if len(host.logs) != logsAfterFirstFailure {
+		t.Fatalf("expected identical offline error log deduplicated, before=%d after=%d (%+v)", logsAfterFirstFailure, len(host.logs), host.logs)
+	}
+
+	// A different error message should log once and persist the updated status.
+	_ = p.OnTimer(TimerEvent{TimerID: timerReconnect})
+	_ = p.HandleWSEvent(WSEvent{ConnID: connIDMain, Event: "error", Error: "dial tcp 127.0.0.1:8080: i/o timeout"})
+	_ = p.HandleWSEvent(WSEvent{ConnID: connIDMain, Event: "closed", Error: "dial tcp 127.0.0.1:8080: i/o timeout"})
+	if len(host.logs) != logsAfterFirstFailure+1 {
+		t.Fatalf("expected new error message to be logged once, got %d (%+v)", len(host.logs), host.logs)
+	}
+	if host.saveCount != savesAfterFirstFailure+1 {
+		t.Fatalf("expected new error status to persist once, before=%d after=%d", savesAfterFirstFailure, host.saveCount)
+	}
+	if status, _ := host.globals[SettingStatus].(string); !strings.Contains(status, "i/o timeout") {
+		t.Fatalf("expected updated disconnect status containing timeout, got %q", status)
+	}
+
+	// After a successful open, the same error message should be logged again on future failure.
+	_ = p.OnTimer(TimerEvent{TimerID: timerReconnect})
+	_ = p.HandleWSEvent(WSEvent{ConnID: connIDMain, Event: "open"})
+	_ = p.HandleWSEvent(WSEvent{ConnID: connIDMain, Event: "error", Error: "dial tcp 127.0.0.1:8080: i/o timeout"})
+	if len(host.logs) != logsAfterFirstFailure+2 {
+		t.Fatalf("expected error log to reset after successful open, got %d (%+v)", len(host.logs), host.logs)
 	}
 }

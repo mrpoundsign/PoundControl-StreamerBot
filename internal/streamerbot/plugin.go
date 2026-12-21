@@ -79,7 +79,10 @@ type Plugin struct {
 	statusText       string
 	manualDisconnect bool
 	authFailed       bool
+	reconnecting     bool
 	reconnectAttempt int
+	lastSavedUIJSON  string
+	lastErrorLog     string
 	serverInfo       ServerInfo
 
 	actions       []ActionItem
@@ -184,6 +187,8 @@ func (p *Plugin) HandleConfigAction(ev ConfigActionEvent) error {
 	case SettingDisconnectBtn:
 		p.manualDisconnect = true
 		p.authFailed = false
+		p.reconnecting = false
+		p.lastErrorLog = ""
 		p.cancelTimerLocked(timerReconnect)
 		p.cancelTimerLocked(timerHelloTimeout)
 		p.cancelTimerLocked(timerPollViewers)
@@ -254,7 +259,7 @@ func (p *Plugin) OnTimer(tev TimerEvent) error {
 		p.cancelTimerLocked(timerReconnect)
 		if p.state == stateDisconnected || p.state == stateError {
 			if p.cfg.autoConnect && !p.manualDisconnect && !p.authFailed {
-				_ = p.connectLocked()
+				_ = p.connectWithOptionsLocked(true)
 			}
 		}
 	case timerPollViewers:
@@ -278,6 +283,8 @@ func (p *Plugin) HandleWSEvent(ev WSEvent) error {
 
 	switch ev.Event {
 	case "open":
+		p.reconnecting = false
+		p.lastErrorLog = ""
 		p.cancelTimerLocked(timerReconnect)
 		p.state = stateAuthenticating
 		p.statusText = "Connected — awaiting Streamer.bot handshake..."
@@ -289,15 +296,21 @@ func (p *Plugin) HandleWSEvent(ev WSEvent) error {
 
 	case "error":
 		if ev.Error != "" {
-			p.host.Log("WebSocket error: " + ev.Error)
-			p.statusText = "Connection error: " + ev.Error
+			if ev.Error != p.lastErrorLog {
+				p.host.Log("WebSocket error: " + ev.Error)
+				p.lastErrorLog = ev.Error
+			}
 			if p.state == stateConnecting || p.state == stateAuthenticating {
 				p.state = stateError
 			}
-			p.saveUIStateLocked()
+			if !p.reconnecting {
+				p.statusText = "Connection error: " + ev.Error
+				p.saveUIStateLocked()
+			}
 		}
 
 	case "closed":
+		p.reconnecting = false
 		p.cancelTimerLocked(timerHelloTimeout)
 		p.cancelTimerLocked(timerPollViewers)
 		p.activePollMs = 0
@@ -385,16 +398,26 @@ func cloneEditableSettings(gs map[string]any) map[string]any {
 }
 
 func (p *Plugin) connectLocked() error {
+	return p.connectWithOptionsLocked(false)
+}
+
+func (p *Plugin) connectWithOptionsLocked(silent bool) error {
 	p.cancelTimerLocked(timerReconnect)
 	p.cancelTimerLocked(timerHelloTimeout)
 	p.manualDisconnect = false
 	p.authFailed = false
+	p.reconnecting = silent
+	if !silent {
+		p.lastErrorLog = ""
+	}
 	clear(p.pending)
 
 	wsURL := BuildWSURL(p.cfg.host, p.cfg.port, p.cfg.endpoint, p.cfg.useTLS)
 	p.state = stateConnecting
-	p.statusText = "Connecting to " + wsURL + "..."
-	p.saveUIStateLocked()
+	if !silent {
+		p.statusText = "Connecting to " + wsURL + "..."
+		p.saveUIStateLocked()
+	}
 
 	rc := p.host.WSConnect(WSConnectRequest{
 		ConnID:    connIDMain,
@@ -404,6 +427,7 @@ func (p *Plugin) connectLocked() error {
 	if rc == -3 {
 		hostPort := p.cfg.host + ":" + strconv.Itoa(p.cfg.port)
 		msg := fmt.Sprintf("Host %s blocked by sandbox — approve it under Settings → Plugins → Allowed Hosts", hostPort)
+		p.reconnecting = false
 		p.state = stateError
 		p.statusText = msg
 		p.saveUIStateLocked()
@@ -412,9 +436,12 @@ func (p *Plugin) connectLocked() error {
 	}
 	if rc != 0 {
 		msg := fmt.Sprintf("Failed to open WebSocket (code %d)", rc)
+		p.reconnecting = false
 		p.state = stateError
-		p.statusText = msg
-		p.saveUIStateLocked()
+		if !silent || p.statusText != msg {
+			p.statusText = msg
+			p.saveUIStateLocked()
+		}
 		if p.cfg.autoConnect {
 			p.scheduleReconnectLocked()
 		}
@@ -918,6 +945,13 @@ func (p *Plugin) saveUIStateLocked() {
 	out[SettingDisconnectBtn] = map[string]any{
 		"label":    "Disconnect",
 		"disabled": p.state == stateDisconnected,
+	}
+	if encoded, err := json.Marshal(out); err == nil {
+		sig := string(encoded)
+		if sig == p.lastSavedUIJSON {
+			return
+		}
+		p.lastSavedUIJSON = sig
 	}
 	_ = p.host.SaveGlobalSettings(out)
 }
