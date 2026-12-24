@@ -3,7 +3,7 @@ package streamerbot
 import "time"
 
 // PluginVersion can be overridden at build time via -ldflags.
-var PluginVersion = "0.1.0"
+var PluginVersion = "0.1.1"
 
 // VisualPatch mirrors PoundControl's plugin.VisualPatch ABI.
 type VisualPatch struct {
